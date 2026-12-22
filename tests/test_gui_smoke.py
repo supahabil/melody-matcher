@@ -1,0 +1,79 @@
+"""Headless PySide6 GUI smoke tests verifying MainWindow, WaveformWidget, and Note-Transfer Canvas."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from melody_matcher.models import AlignmentMode, MatchResult
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+
+def test_mainwindow_and_note_transfer_animation_render_offscreen(tmp_path: Path) -> None:
+    """Verify the PySide6 desktop window and 3-phase Note-Transfer Animation render cleanly."""
+    qt_widgets = pytest.importorskip("PySide6.QtWidgets")
+    pytest.importorskip("pyqtgraph")
+
+    from melody_matcher.ui.main_window import MainWindow
+    from melody_matcher.ui.theme import DARK_STYLESHEET
+
+    app = qt_widgets.QApplication.instance() or qt_widgets.QApplication([])
+    app.setStyleSheet(DARK_STYLESHEET)
+
+    win = MainWindow(index_dir=tmp_path / "gui_idx")
+    win.resize(1280, 800)
+
+    # 1. Test waveform rendering & region selection
+    sr = 22_050
+    t = np.linspace(0.0, 12.0, 12 * sr, dtype=np.float32)
+    sine = 0.5 * np.sin(2.0 * np.pi * 440.0 * t)
+    win.waveform.set_waveform(sine, sr)
+    s, e = win.waveform.get_region()
+    assert e > s
+
+    # 2. Populate a realistic MatchResult with aligned query & match pitch contours
+    qt = np.linspace(45.0, 63.0, 180, dtype=np.float32)
+    qp = np.repeat(np.array([69, 67, 64, 62, 60, 64, 67, 69, 72], dtype=np.float32), 20)
+    mt = np.linspace(30.0, 50.0, 180, dtype=np.float32)
+    mp = qp - np.float32(5.0)
+
+    match = MatchResult(
+        track_id="tom_petty",
+        title="I Won't Back Down",
+        artist="Tom Petty",
+        source_path="",
+        source_type="audio",
+        similarity_score=0.72,
+        query_start_sec=45.0,
+        query_end_sec=63.0,
+        match_start_sec=30.0,
+        match_end_sec=50.0,
+        key_offset_semitones=5.0,
+        tempo_ratio=1.11,
+        pitch_mae_semitones=0.35,
+        explanation="[Hybrid: Melody 68% + Harmony 72%] Exact Perfect 4th match",
+        alignment_mode=AlignmentMode.SUBSEQUENCE_DTW,
+        aligned_query_times=qt,
+        aligned_query_pitch=qp,
+        aligned_match_times=mt,
+        aligned_match_pitch=mp,
+    )
+
+    win.populate_matches([match])
+    assert win.table.rowCount() == 1
+    assert win.table.item(0, 2).text() == "I Won't Back Down"
+
+    # 3. Render NoteTransferCanvas at Departure (10%), Flight/Morph (55%), and Snap Lock (100%)
+    canvas = win.visualizer.canvas
+    for progress in (0.10, 0.55, 1.00):
+        canvas.set_progress(progress)
+        pix = canvas.grab()
+        assert not pix.isNull()
+        assert pix.width() >= 300 and pix.height() >= 250
+
+    canvas.pause()
+    win.close()
