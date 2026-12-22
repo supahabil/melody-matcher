@@ -1,0 +1,25 @@
+# Python & virtual environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Local melody indices & datasets
+melody_index/
+*.faiss
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+data/
+
+# macOS / Editor
+.DS_Store
+.vscode/
+.idea/

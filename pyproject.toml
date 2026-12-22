@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "melody-matcher"
+version = "0.2.0"
+description = "Key- and tempo-invariant melodic subsequence matching engine (MIR)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.11",
+    "librosa>=0.10",
+    "soundfile>=0.12",
+    "faiss-cpu>=1.8",
+    "pretty_midi>=0.2.10",
+    "yt-dlp>=2024.8.0",
+]
+
+[project.optional-dependencies]
+neural = [
+    "basic-pitch>=0.3.2",
+    "onnxruntime>=1.17",
+]
+separation = [
+    "demucs>=4.0.1",
+]
+ui = [
+    "PySide6>=6.7",
+    "pyqtgraph>=0.13",
+    "sounddevice>=0.4.6",
+]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.5",
+]
+
+[project.scripts]
+melody-matcher = "melody_matcher.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
