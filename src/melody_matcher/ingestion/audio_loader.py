@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import shutil
 import subprocess
 import tempfile
@@ -10,6 +11,13 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 import numpy as np
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def strip_ansi(text: str) -> str:
+    """Remove terminal ANSI color escape codes from error strings."""
+    return _ANSI_ESCAPE_RE.sub("", text).strip()
 
 
 @dataclass(slots=True)
@@ -126,7 +134,7 @@ def load_audio_from_url(
     start_sec: float | None = None,
     end_sec: float | None = None,
 ) -> AudioData:
-    """Download audio stream from a media URL using yt-dlp and optionally slice via ffmpeg."""
+    """Download audio stream from a media URL using yt-dlp with macOS/403 fallbacks."""
     try:
         import yt_dlp
     except ImportError as exc:
@@ -134,37 +142,73 @@ def load_audio_from_url(
             "yt-dlp is required to ingest media URLs. Install with `pip install yt-dlp`."
         ) from exc
 
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+    has_afconvert = Path("/usr/bin/afconvert").exists()
+
+    # Format preference: when ffmpeg is absent on macOS, prefer AAC/m4a/mp4 so CoreAudio/afconvert decodes natively
+    fmt_pref = (
+        "bestaudio/best"
+        if has_ffmpeg
+        else "bestaudio[ext=m4a]/bestaudio[acodec^=mp4a]/18/best[ext=mp4]/bestaudio/best"
+    )
+
+    # Ordered fallback strategies: format 18 (MP4/AAC) avoids YouTube 403s on audio-only streams
+    # and converts cleanly to mono WAV via macOS afconvert / ffmpeg.
+    strategies: list[dict[str, object]] = [
+        {"format": "18/best[ext=mp4]/bestaudio[ext=m4a]/best"},
+        {"format": fmt_pref},
+        {"format": "bestaudio/best", "extractor_args": {"youtube": {"player_client": ["android", "ios"]}}},
+    ]
+
     with tempfile.TemporaryDirectory(prefix="melody_matcher_url_") as tmp_dir:
         tmp_path = Path(tmp_dir)
-        out_tmpl = str(tmp_path / "audio.%(ext)s")
-        has_ffmpeg = shutil.which("ffmpeg") is not None
-        ydl_opts: dict[str, object] = {
-            "format": "bestaudio/best" if has_ffmpeg else "bestaudio[ext=m4a]/bestaudio/best",
-            "outtmpl": out_tmpl,
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-        }
-        if has_ffmpeg:
-            ydl_opts["postprocessors"] = [
-                {
-                    "key": "FFmpegExtractAudio",
-                    "preferredcodec": "wav",
-                    "preferredquality": "0",
-                }
-            ]
+        title = "URL Track"
+        audio_file: Path | None = None
+        last_error: str = ""
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            title = str(info.get("title") or "URL Track")
+        for extra_opts in strategies:
+            # Clean up any partial artifacts from previous attempts
+            for old in tmp_path.glob("audio.*"):
+                old.unlink(missing_ok=True)
 
-        downloaded = list(tmp_path.glob("audio.*"))
-        if not downloaded:
-            raise RuntimeError(f"yt-dlp did not produce an audio file for URL: {url}")
-        audio_file = downloaded[0]
+            ydl_opts: dict[str, object] = {
+                "outtmpl": str(tmp_path / "audio.%(ext)s"),
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "nocolor": True,
+                **extra_opts,
+            }
+            if has_ffmpeg:
+                ydl_opts["postprocessors"] = [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "wav",
+                        "preferredquality": "0",
+                    }
+                ]
 
-        # If ffmpeg is present and slicing is requested, slice cleanly before decoding
-        if shutil.which("ffmpeg") and (start_sec is not None or end_sec is not None):
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    title = str(info.get("title") or "URL Track")
+                downloaded = sorted(tmp_path.glob("audio.*"))
+                if downloaded:
+                    audio_file = downloaded[0]
+                    break
+            except Exception as exc:  # noqa: BLE001
+                last_error = strip_ansi(str(exc))
+                continue
+
+        if audio_file is None:
+            raise RuntimeError(
+                f"Could not download audio from URL ({last_error or 'unknown error'}).\n\n"
+                "Tip: YouTube occasionally blocks automated downloads for some music videos. "
+                "Try another video link for the same song or load a local WAV/MP3 file."
+            )
+
+        # Convert to clean mono WAV via ffmpeg or macOS built-in afconvert when available
+        if has_ffmpeg and (start_sec is not None or end_sec is not None):
             sliced_wav = tmp_path / "sliced.wav"
             cmd = ["ffmpeg", "-y", "-v", "error"]
             if start_sec is not None and start_sec > 0:
@@ -179,6 +223,31 @@ def load_audio_from_url(
             subprocess.run(cmd, check=True)
             loaded = load_audio(sliced_wav, target_sr=target_sr)
             loaded.offset_sec = float(start_sec or 0.0)
+        elif has_afconvert and audio_file.suffix.lower() != ".wav":
+            converted_wav = tmp_path / "converted.wav"
+            res = subprocess.run(
+                [
+                    "/usr/bin/afconvert",
+                    "-f",
+                    "WAVE",
+                    "-d",
+                    f"LEI16@{target_sr}",
+                    "-c",
+                    "1",
+                    str(audio_file),
+                    str(converted_wav),
+                ],
+                capture_output=True,
+                check=False,
+                text=True,
+            )
+            target_file = converted_wav if res.returncode == 0 and converted_wav.exists() else audio_file
+            loaded = load_audio(
+                target_file,
+                target_sr=target_sr,
+                start_sec=start_sec,
+                end_sec=end_sec,
+            )
         else:
             loaded = load_audio(
                 audio_file,

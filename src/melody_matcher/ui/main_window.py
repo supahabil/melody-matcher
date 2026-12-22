@@ -32,7 +32,7 @@ from melody_matcher.alignment.scorer import format_timestamp
 from melody_matcher.config import EngineConfig
 from melody_matcher.engine import MelodySearchEngine
 from melody_matcher.indexing.builder import IndexStats
-from melody_matcher.ingestion.audio_loader import AudioData
+from melody_matcher.ingestion.audio_loader import AudioData, strip_ansi
 from melody_matcher.ingestion.mic_capture import MicRecorder
 from melody_matcher.models import AlignmentMode, MatchResult, MelodySequence
 from melody_matcher.ui.audio_player import AudioSegmentPlayer
@@ -647,10 +647,11 @@ class MainWindow(QMainWindow):
         )
 
     def _on_worker_error(self, message: str) -> None:
+        clean_msg = strip_ansi(message)
         self.btn_load.setEnabled(True)
         self.btn_index_audio.setEnabled(True)
         self.btn_index_midi.setEnabled(True)
         self.btn_search.setEnabled(self._current_audio is not None)
         self.progress_bar.hide()
-        self.statusBar().showMessage(f"Error: {message}")
-        QMessageBox.critical(self, "Operation Failed", message)
+        self.statusBar().showMessage(f"Error: {clean_msg.splitlines()[0] if clean_msg else 'Failed'}")
+        QMessageBox.critical(self, "Operation Failed", clean_msg)
