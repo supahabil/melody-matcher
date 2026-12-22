@@ -61,6 +61,10 @@ class MelodySequence:
     frame_rate_hz: float = 20.0
     notes: list[NoteEvent] = field(default_factory=list)
     source_type: str = "audio"
+    # Optional Phase 2.5 sharpened zero-mean CQT chroma track (shape (12, T_c), float32)
+    chroma: np.ndarray | None = None
+    chroma_times: np.ndarray | None = None
+    chroma_frame_rate_hz: float = 10.0
 
     def __post_init__(self) -> None:
         self.times = np.asarray(self.times, dtype=np.float32)
@@ -71,6 +75,17 @@ class MelodySequence:
                 f"MelodySequence length mismatch: times={len(self.times)}, "
                 f"pitch_midi={len(self.pitch_midi)}, voicing={len(self.voicing)}"
             )
+        if self.chroma is not None:
+            self.chroma = np.asarray(self.chroma, dtype=np.float32)
+            if self.chroma.ndim != 2 or self.chroma.shape[0] != 12:
+                raise ValueError(f"Expected chroma shape (12, T), got {self.chroma.shape}")
+            if self.chroma_times is None:
+                self.chroma_times = (
+                    np.arange(self.chroma.shape[1], dtype=np.float32)
+                    / np.float32(self.chroma_frame_rate_hz)
+                )
+            else:
+                self.chroma_times = np.asarray(self.chroma_times, dtype=np.float32)
 
     @property
     def num_frames(self) -> int:
@@ -130,6 +145,15 @@ class MelodySequence:
             if n.offset > s and n.onset < e
         ]
 
+        sliced_chroma: np.ndarray | None = None
+        sliced_chroma_times: np.ndarray | None = None
+        if self.chroma is not None and self.chroma_times is not None and self.chroma.shape[1] > 0:
+            c_mask = (self.chroma_times >= s - 1e-6) & (self.chroma_times <= e + 1e-6)
+            sliced_chroma = self.chroma[:, c_mask].copy()
+            sliced_chroma_times = self.chroma_times[c_mask].copy()
+            if reset_origin and sliced_chroma_times.size > 0:
+                sliced_chroma_times = sliced_chroma_times - np.float32(origin)
+
         return MelodySequence(
             track_id=self.track_id,
             times=times,
@@ -139,6 +163,9 @@ class MelodySequence:
             frame_rate_hz=self.frame_rate_hz,
             notes=sliced_notes,
             source_type=self.source_type,
+            chroma=sliced_chroma,
+            chroma_times=sliced_chroma_times,
+            chroma_frame_rate_hz=self.chroma_frame_rate_hz,
         )
 
     def to_bytes(self) -> bytes:
@@ -152,14 +179,20 @@ class MelodySequence:
             if self.notes
             else np.zeros((0, 4), dtype=np.float32)
         )
-        np.savez_compressed(
-            buf,
-            times=self.times,
-            pitch_midi=self.pitch_midi,
-            voicing=self.voicing,
-            notes=note_arr,
-            meta=np.array([self.duration, self.frame_rate_hz], dtype=np.float64),
-        )
+        payload: dict[str, np.ndarray] = {
+            "times": self.times,
+            "pitch_midi": self.pitch_midi,
+            "voicing": self.voicing,
+            "notes": note_arr,
+            "meta": np.array(
+                [self.duration, self.frame_rate_hz, self.chroma_frame_rate_hz],
+                dtype=np.float64,
+            ),
+        }
+        if self.chroma is not None and self.chroma_times is not None:
+            payload["chroma"] = self.chroma
+            payload["chroma_times"] = self.chroma_times
+        np.savez_compressed(buf, **payload)
         return buf.getvalue()
 
     @classmethod
@@ -177,6 +210,8 @@ class MelodySequence:
             voicing = data["voicing"]
             note_arr = data["notes"]
             meta = data["meta"]
+            chroma = data["chroma"] if "chroma" in data.files else None
+            chroma_times = data["chroma_times"] if "chroma_times" in data.files else None
         notes = [
             NoteEvent(
                 onset=float(row[0]),
@@ -186,6 +221,7 @@ class MelodySequence:
             )
             for row in note_arr
         ]
+        chroma_rate = float(meta[2]) if len(meta) >= 3 else 10.0
         return cls(
             track_id=track_id,
             times=times,
@@ -195,6 +231,9 @@ class MelodySequence:
             frame_rate_hz=float(meta[1]),
             notes=notes,
             source_type=source_type,
+            chroma=chroma,
+            chroma_times=chroma_times,
+            chroma_frame_rate_hz=chroma_rate,
         )
 
 
@@ -207,6 +246,16 @@ class ContourWindow:
     end_sec: float
     mean_pitch_midi: float
     vector: np.ndarray  # shape (D,), float32, L2-normalized
+
+
+@dataclass(slots=True)
+class ChromaWindow:
+    """Flattened L2-normalized zero-mean sharpened chroma vector for a sliding window."""
+
+    track_id: str
+    start_sec: float
+    end_sec: float
+    vector: np.ndarray  # shape (12 * W,), float32, L2-normalized
 
 
 @dataclass(slots=True)

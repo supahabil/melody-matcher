@@ -137,15 +137,19 @@ def retrieve_candidates(
                 )
             )
 
-    # Sort descending by vote_score and suppress overlapping regions on the same track
+    # Sort descending by vote_score and cap candidates per track so long songs don't starve short ones
     raw_candidates.sort(key=lambda c: (c.vote_score, c.vote_count), reverse=True)
     kept: list[CandidateRegion] = []
+    per_track: dict[str, int] = defaultdict(int)
     for cand in raw_candidates:
         if len(kept) >= ret_cfg.max_candidates:
             break
+        if per_track[cand.track_id] >= ret_cfg.max_candidates_per_track:
+            continue
         if _overlaps_existing(cand, kept):
             continue
         kept.append(cand)
+        per_track[cand.track_id] += 1
 
     return kept
 

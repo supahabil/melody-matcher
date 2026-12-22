@@ -24,6 +24,7 @@ from melody_matcher.extraction.postprocess import clean_pitch_contour, segment_c
 from melody_matcher.extraction.separator import isolate_melodic_signal
 from melody_matcher.ingestion.midi_loader import notes_to_melody_sequence
 from melody_matcher.models import MelodySequence, NoteEvent
+from melody_matcher.representation.chroma import extract_sharpened_chroma
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,18 @@ def extract_melody_from_audio(
 
     notes = segment_contour_to_notes(grid_times, clean_pitch, clean_voicing, config=cfg)
 
+    chroma_arr: np.ndarray | None = None
+    chroma_times: np.ndarray | None = None
+    if cfg.extract_chroma and source_type != "mic":
+        extracted_c = extract_sharpened_chroma(
+            y,
+            sample_rate,
+            config=cfg,
+            time_offset_sec=time_offset_sec,
+        )
+        if extracted_c is not None:
+            chroma_arr, chroma_times = extracted_c
+
     return MelodySequence(
         track_id=track_id,
         times=grid_times,
@@ -132,6 +145,9 @@ def extract_melody_from_audio(
         frame_rate_hz=cfg.contour_frame_rate_hz,
         notes=notes,
         source_type=source_type,
+        chroma=chroma_arr,
+        chroma_times=chroma_times,
+        chroma_frame_rate_hz=cfg.chroma_frame_rate_hz,
     )
 
 

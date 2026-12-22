@@ -8,7 +8,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
-from melody_matcher.models import ContourWindow, MelodySequence, TrackMetadata
+from melody_matcher.models import ChromaWindow, ContourWindow, MelodySequence, TrackMetadata
 
 
 @dataclass(slots=True)
@@ -57,7 +57,16 @@ class MelodyStore:
                 FOREIGN KEY (track_id) REFERENCES tracks(track_id) ON DELETE CASCADE
             );
 
+            CREATE TABLE IF NOT EXISTS chroma_windows (
+                vector_id INTEGER PRIMARY KEY,
+                track_id TEXT NOT NULL,
+                start_sec REAL NOT NULL,
+                end_sec REAL NOT NULL,
+                FOREIGN KEY (track_id) REFERENCES tracks(track_id) ON DELETE CASCADE
+            );
+
             CREATE INDEX IF NOT EXISTS idx_windows_track_id ON windows(track_id);
+            CREATE INDEX IF NOT EXISTS idx_chroma_windows_track_id ON chroma_windows(track_id);
             """
         )
         self._conn.commit()
@@ -67,6 +76,69 @@ class MelodyStore:
 
     def next_vector_id(self) -> int:
         row = self._conn.execute("SELECT COALESCE(MAX(vector_id), -1) + 1 FROM windows").fetchone()
+        return int(row[0])
+
+    def next_chroma_vector_id(self) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(vector_id), -1) + 1 FROM chroma_windows"
+        ).fetchone()
+        return int(row[0])
+
+    def upsert_chroma_windows(
+        self,
+        track_id: str,
+        chroma_windows: list[ChromaWindow],
+        start_vector_id: int,
+    ) -> list[int]:
+        """Store chroma window metadata rows and return assigned FAISS vector IDs."""
+        assigned: list[int] = []
+        rows = []
+        for offset, win in enumerate(chroma_windows):
+            vid = start_vector_id + offset
+            assigned.append(vid)
+            rows.append((vid, track_id, win.start_sec, win.end_sec))
+        if rows:
+            with self._conn:
+                self._conn.executemany(
+                    """
+                    INSERT OR REPLACE INTO chroma_windows (
+                        vector_id, track_id, start_sec, end_sec
+                    )
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    rows,
+                )
+        return assigned
+
+    def get_chroma_windows_by_ids(self, vector_ids: Iterable[int]) -> dict[int, WindowRecord]:
+        """Batch-fetch chroma window metadata for a set of FAISS vector IDs."""
+        unique_ids = sorted({int(v) for v in vector_ids if int(v) >= 0})
+        if not unique_ids:
+            return {}
+
+        result: dict[int, WindowRecord] = {}
+        chunk_size = 900
+        for i in range(0, len(unique_ids), chunk_size):
+            chunk = unique_ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT vector_id, track_id, start_sec, end_sec "
+                f"FROM chroma_windows WHERE vector_id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            for row in rows:
+                vid = int(row["vector_id"])
+                result[vid] = WindowRecord(
+                    vector_id=vid,
+                    track_id=row["track_id"],
+                    start_sec=float(row["start_sec"]),
+                    end_sec=float(row["end_sec"]),
+                    mean_pitch_midi=0.0,
+                )
+        return result
+
+    def count_chroma_windows(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) FROM chroma_windows").fetchone()
         return int(row[0])
 
     def has_track(self, track_id: str) -> bool:

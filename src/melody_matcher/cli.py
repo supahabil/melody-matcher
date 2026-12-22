@@ -85,10 +85,11 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.command == "stats":
-            print(f"Index dir:      {engine.index_dir}")
-            print(f"Vector backend: {engine.vector_index.backend_name}")
-            print(f"Tracks:         {engine.store.count_tracks()}")
-            print(f"Windows:        {engine.store.count_windows()}")
+            print(f"Index dir:       {engine.index_dir}")
+            print(f"Vector backend:  {engine.vector_index.backend_name}")
+            print(f"Tracks:          {engine.store.count_tracks()}")
+            print(f"Contour windows: {engine.store.count_windows()}")
+            print(f"Chroma windows:  {engine.store.count_chroma_windows()}")
             return 0
 
         if args.command == "search":
