@@ -77,3 +77,18 @@ def test_mainwindow_and_note_transfer_animation_render_offscreen(tmp_path: Path)
 
     canvas.pause()
     win.close()
+
+
+def test_audio_segment_player_prepare_clip_fades_and_bounds() -> None:
+    """Verify audio slice preparation clips safely and applies smooth anti-click fades."""
+    pytest.importorskip("PySide6.QtCore")
+    from melody_matcher.ui.audio_player import _prepare_clip
+
+    sr = 22_050
+    sig = np.ones(sr * 5, dtype=np.float32) * 1.5  # intentionally hot
+    clip = _prepare_clip(sig, sr, start_sec=1.0, end_sec=3.0)
+    assert len(clip) == sr * 2
+    assert float(np.max(clip)) <= 0.981
+    assert float(clip[0]) == 0.0
+    assert float(clip[-1]) == 0.0
+    assert float(clip[len(clip) // 2]) == pytest.approx(0.98, abs=1e-3)

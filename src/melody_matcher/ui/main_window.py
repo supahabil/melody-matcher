@@ -655,3 +655,11 @@ class MainWindow(QMainWindow):
         self.progress_bar.hide()
         self.statusBar().showMessage(f"Error: {clean_msg.splitlines()[0] if clean_msg else 'Failed'}")
         QMessageBox.critical(self, "Operation Failed", clean_msg)
+
+    def closeEvent(self, event: object) -> None:
+        """Ensure background audio playback and mic streams stop cleanly on window close."""
+        self._player.stop()
+        if self._mic.is_recording:
+            self._mic_timer.stop()
+            self._mic.stop()
+        super().closeEvent(event)  # type: ignore[arg-type]
