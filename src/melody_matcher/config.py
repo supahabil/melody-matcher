@@ -11,7 +11,7 @@ class ExtractionConfig:
 
     audio_sample_rate: int = 22_050
     contour_frame_rate_hz: float = 20.0  # 50 ms frame step
-    fmin_hz: float = 65.41  # C2
+    fmin_hz: float = 82.41  # E2 (low guitar string; avoids sub-bass/kick-drum lock)
     fmax_hz: float = 1046.50  # C6
     voicing_threshold: float = 0.25
     median_filter_frames: int = 3

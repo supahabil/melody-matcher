@@ -239,6 +239,8 @@ class AlignmentPath:
     pitch_mae_semitones: float
     path_linearity: float
     voiced_agreement: float
+    matched_voiced_duration_sec: float
+    matched_pitch_std_semitones: float
     raw_score: float
     mode: AlignmentMode
 

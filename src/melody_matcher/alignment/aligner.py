@@ -347,6 +347,13 @@ def align_local_smith_waterman(
     )
 
 
+def _octave_aware_pitch_diff(diff: np.ndarray, *, octave_penalty: float = 0.65) -> np.ndarray:
+    """Compute pitch error softening exact +/-12 st octave flips (common in polyphonic mixes/QbH)."""
+    d1 = np.abs(diff - np.float32(12.0)) + np.float32(octave_penalty)
+    d2 = np.abs(diff - np.float32(24.0)) + np.float32(2.0 * octave_penalty)
+    return np.minimum(diff, np.minimum(d1, d2))
+
+
 def _build_cost_matrix(
     q_p: np.ndarray,
     q_v: np.ndarray,
@@ -362,7 +369,7 @@ def _build_cost_matrix(
 
     q_safe = np.where(q_v, q_p - np.float32(key_offset), np.float32(0.0))
     r_safe = np.where(r_v, r_p, np.float32(0.0))
-    diff = np.abs(q_safe[:, None] - r_safe[None, :])
+    diff = _octave_aware_pitch_diff(np.abs(q_safe[:, None] - r_safe[None, :]))
     voiced_cost = np.minimum(diff, np.float32(cfg.max_frame_pitch_error))
 
     cost = np.full((len(q_p), len(r_p)), np.float32(cfg.unvoiced_mismatch_cost), dtype=np.float32)
@@ -386,7 +393,7 @@ def _build_similarity_matrix(
 
     q_safe = np.where(q_v, q_p - np.float32(key_offset), np.float32(0.0))
     r_safe = np.where(r_v, r_p, np.float32(0.0))
-    diff = np.abs(q_safe[:, None] - r_safe[None, :])
+    diff = _octave_aware_pitch_diff(np.abs(q_safe[:, None] - r_safe[None, :]))
 
     tol = np.float32(max(0.25, cfg.pitch_tolerance_semitones))
     voiced_sim = np.clip(np.float32(1.0) - diff / tol, np.float32(-1.5), np.float32(1.0))
@@ -424,11 +431,16 @@ def _finalize_alignment_path(
         return None
 
     key_offset = float(np.median(qp[both_voiced] - rp[both_voiced]))
-    pitch_errors = np.abs((qp[both_voiced] - key_offset) - rp[both_voiced])
+    pitch_errors = _octave_aware_pitch_diff(np.abs((qp[both_voiced] - key_offset) - rp[both_voiced]))
     pitch_mae = float(np.mean(pitch_errors))
+    matched_pitch_std = float(np.std(rp[both_voiced]))
 
-    # Voiced agreement: fraction of frames where voicing state matches
-    voiced_agreement = float(np.mean(qv == rv))
+    # Voiced overlap: fraction of aligned path where BOTH tracks actually carry melody
+    # (prevents unvoiced silence matching silence from inflating confidence)
+    either_voiced = qv | rv
+    voiced_overlap = float(np.sum(both_voiced) / max(1, int(np.sum(either_voiced))))
+    frame_step = 1.0 / max(1.0, query.frame_rate_hz)
+    matched_voiced_dur = float(int(np.sum(both_voiced)) * frame_step)
 
     # Robust linear regression slope of match_time vs query_time -> match_span / query_span
     q_var = float(np.var(qt))
@@ -459,7 +471,9 @@ def _finalize_alignment_path(
         tempo_ratio=tempo_ratio,
         pitch_mae_semitones=pitch_mae,
         path_linearity=linearity,
-        voiced_agreement=voiced_agreement,
+        voiced_agreement=voiced_overlap,
+        matched_voiced_duration_sec=matched_voiced_dur,
+        matched_pitch_std_semitones=matched_pitch_std,
         raw_score=raw_score,
         mode=mode,
     )

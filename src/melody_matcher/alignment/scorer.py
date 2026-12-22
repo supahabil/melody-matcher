@@ -73,11 +73,14 @@ def compute_similarity_score(
 
     q_dur = max(0.0, path.query_end_sec - path.query_start_sec)
     m_dur = max(0.0, path.match_end_sec - path.match_start_sec)
-    effective_dur = min(q_dur, m_dur)
+    effective_dur = min(q_dur, m_dur, path.matched_voiced_duration_sec)
 
     if effective_dur < cfg.min_match_duration_sec:
         return 0.0
     if not (cfg.min_tempo_ratio <= path.tempo_ratio <= cfg.max_tempo_ratio):
+        return 0.0
+    # Reject flat single-note / drone matches
+    if path.matched_pitch_std_semitones < 0.35:
         return 0.0
 
     # Exponential decay on mean pitch error after key alignment
@@ -89,10 +92,13 @@ def compute_similarity_score(
     # Warping smoothness (linear constant-tempo matches score ~1.0)
     linearity_factor = 0.55 + 0.45 * float(np.clip(path.path_linearity, 0.0, 1.0))
 
-    # Voicing consistency
-    voicing_factor = 0.65 + 0.35 * float(np.clip(path.voiced_agreement, 0.0, 1.0))
+    # Voiced overlap consistency (both tracks actively carrying melody)
+    voicing_factor = 0.45 + 0.55 * float(np.clip(path.voiced_agreement, 0.0, 1.0))
 
-    score = pitch_score * dur_factor * linearity_factor * voicing_factor
+    # Penalize near-monotone matches smoothly between 0.35 and 1.2 semitones std
+    melodic_complexity = min(1.0, max(0.25, path.matched_pitch_std_semitones / 1.2))
+
+    score = pitch_score * dur_factor * linearity_factor * voicing_factor * melodic_complexity
     return float(np.clip(score, 0.0, 1.0))
 
 

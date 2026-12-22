@@ -137,14 +137,15 @@ def load_audio_from_url(
     with tempfile.TemporaryDirectory(prefix="melody_matcher_url_") as tmp_dir:
         tmp_path = Path(tmp_dir)
         out_tmpl = str(tmp_path / "audio.%(ext)s")
+        has_ffmpeg = shutil.which("ffmpeg") is not None
         ydl_opts: dict[str, object] = {
-            "format": "bestaudio/best",
+            "format": "bestaudio/best" if has_ffmpeg else "bestaudio[ext=m4a]/bestaudio/best",
             "outtmpl": out_tmpl,
             "quiet": True,
             "no_warnings": True,
             "noplaylist": True,
         }
-        if shutil.which("ffmpeg"):
+        if has_ffmpeg:
             ydl_opts["postprocessors"] = [
                 {
                     "key": "FFmpegExtractAudio",
