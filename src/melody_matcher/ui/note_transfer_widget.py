@@ -1,13 +1,11 @@
-"""Interactive Melodic Note-Transfer Animation & Aligned Pitch Contour Visualizer.
+"""Interactive Melodic Note-Transfer Animation & A/B Pattern Comparison Visualizer.
 
-Implements the signature album-to-album note-transfer animation:
-  1. Departure (0% -> 25%): Extracted query melody notes lift out of the Query Song's
-     album card on the left with glowing motion trails.
-  2. Flight & Morph (25% -> 85%): Notes glide across the piano-roll stage while
-     shifting vertically by `-key_offset_semitones` and scaling horizontally by
-     `tempo_ratio`.
-  3. Lock-On Snap (85% -> 100%): Query notes land directly onto the matching notes
-     of the resembling target song with an emerald lock-in halo.
+Features:
+  - 60 FPS album-to-album Note-Transfer Animation (Departure -> Transpose/Warp -> Lock-On).
+  - Click directly on the left album card, right album card, or any note/position on the
+    piano-roll stage to immediately hear that exact pattern or jump to that note.
+  - DAW-style A/B switcher (`A: Query`, `B: Matched`, `A -> B Alternate`, `Stop`) with
+    live sweeping playhead and real-time note illumination across both tabs.
 """
 
 from __future__ import annotations
@@ -16,12 +14,14 @@ import math
 
 import numpy as np
 import pyqtgraph as pg
-from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QBrush,
     QColor,
+    QCursor,
     QFont,
     QLinearGradient,
+    QMouseEvent,
     QPainter,
     QPainterPath,
     QPen,
@@ -69,18 +69,22 @@ def _ease_out_back(t: float) -> float:
 
 
 class NoteTransferCanvas(QWidget):
-    """60 FPS QPainter canvas animating notes from Query Album -> Matched Song's piano roll."""
+    """Interactive 60 FPS QPainter canvas with clickable album cards, notes, and live playhead."""
+
+    # Emitted when user clicks the left album, right album, or piano-roll stage:
+    # (lane: "query" | "match", start_fraction: 0.0 .. 1.0)
+    play_requested = Signal(str, float)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setMinimumHeight(300)
+        self.setMouseTracking(True)
 
         self._query_title = "Query Song"
         self._match: MatchResult | None = None
         self._query_notes: list[NoteEvent] = []
         self._target_notes: list[NoteEvent] = []
 
-        # Relative timing & pitch bounds for the stage
         self._q_origin = 0.0
         self._q_span = 1.0
         self._m_origin = 0.0
@@ -88,9 +92,22 @@ class NoteTransferCanvas(QWidget):
         self._pitch_min = 48.0
         self._pitch_max = 76.0
 
-        self._progress = 0.0  # 0.0 .. 1.0
+        self._progress = 0.0  # morph animation 0.0 .. 1.0
         self._playing = False
         self._loop = False
+
+        # Live A/B audio listening state
+        self._active_lane: str | None = None  # "query" | "match" | None
+        self._audio_playhead: float | None = None  # 0.0 .. 1.0 across matched pattern
+
+        # Cached interactive hitboxes updated during layout/paint
+        self._left_card = QRectF()
+        self._right_card = QRectF()
+        self._stage = QRectF()
+        self._stage_inner = QRectF()
+        self._query_hitboxes: list[tuple[QRectF, NoteEvent, float]] = []
+        self._target_hitboxes: list[tuple[QRectF, NoteEvent, float]] = []
+        self._hover_target: tuple[str, int] | None = None  # ("query"|"match"|"card", idx)
 
         self._timer = QTimer(self)
         self._timer.setInterval(16)  # ~60 FPS
@@ -113,6 +130,14 @@ class NoteTransferCanvas(QWidget):
     def set_loop(self, enabled: bool) -> None:
         self._loop = bool(enabled)
 
+    def set_audio_state(self, active_lane: str | None, playhead_frac: float | None) -> None:
+        """Update which song lane ('query' | 'match' | None) is playing and the playhead [0..1]."""
+        self._active_lane = active_lane
+        self._audio_playhead = (
+            max(0.0, min(1.0, float(playhead_frac))) if playhead_frac is not None else None
+        )
+        self.update()
+
     def set_match(self, query_title: str, match: MatchResult | None) -> None:
         """Load a new MatchResult, extract display notes, and start the transfer animation."""
         self._timer.stop()
@@ -121,12 +146,14 @@ class NoteTransferCanvas(QWidget):
         self._match = match
         self._query_notes = []
         self._target_notes = []
+        self._active_lane = None
+        self._audio_playhead = None
+        self._hover_target = None
 
         if match is None:
             self.set_progress(0.0)
             return
 
-        # Segment clean note pills from the aligned pitch contours (fallback to sampled points)
         if (
             match.aligned_query_times is not None
             and match.aligned_query_pitch is not None
@@ -151,7 +178,6 @@ class NoteTransferCanvas(QWidget):
                 m_voic,
             )
 
-        # Keep animation readable (cap to at most 48 most prominent notes if very busy)
         if len(self._query_notes) > 48:
             self._query_notes = sorted(
                 sorted(self._query_notes, key=lambda n: n.duration, reverse=True)[:48],
@@ -168,7 +194,6 @@ class NoteTransferCanvas(QWidget):
         self._m_origin = match.match_start_sec
         self._m_span = max(0.5, match.match_end_sec - match.match_start_sec)
 
-        # Compute comfortable shared pitch window covering both original and transposed notes
         all_pitches: list[float] = []
         key_off = match.key_offset_semitones
         for n in self._query_notes:
@@ -204,7 +229,6 @@ class NoteTransferCanvas(QWidget):
     def _on_tick(self) -> None:
         if not self._playing:
             return
-        # Full transfer takes ~2.8 seconds (smooth cinematic glide)
         next_p = self._progress + (16.0 / 2800.0)
         if next_p >= 1.0:
             if self._loop:
@@ -217,8 +241,91 @@ class NoteTransferCanvas(QWidget):
             self.set_progress(next_p)
 
     # ------------------------------------------------------------------
+    # Mouse Interaction (Click-to-Listen & Hover Tooltips)
+    # ------------------------------------------------------------------
+
+    def _hit_test(self, pos: QPointF) -> tuple[str, float, str | None, tuple[str, int] | None]:
+        """Resolve a mouse coordinate to `(lane, start_fraction, tooltip, hover_key)`."""
+        if self._match is None:
+            return "", 0.0, None, None
+
+        if self._left_card.contains(pos):
+            return "query", 0.0, "Click to play Query Song pattern (A)", ("card", 0)
+        if self._right_card.contains(pos):
+            return "match", 0.0, "Click to play Matched Song pattern (B)", ("card", 1)
+
+        # Prioritize notes belonging to the currently active lane when overlapping
+        check_order = (
+            [("match", self._target_hitboxes), ("query", self._query_hitboxes)]
+            if self._active_lane == "match"
+            else [("query", self._query_hitboxes), ("match", self._target_hitboxes)]
+        )
+        for lane, boxes in check_order:
+            for idx, (rect, note, frac) in enumerate(boxes):
+                if rect.adjusted(-3, -4, 3, 4).contains(pos):
+                    song_label = "Query (A)" if lane == "query" else "Matched Song (B)"
+                    tip = (
+                        f"{song_label} · {_midi_to_label(note.pitch_midi)} at "
+                        f"{format_timestamp(note.onset)} — Click to play from here"
+                    )
+                    return lane, frac, tip, (lane, idx)
+
+        # Clicking empty space inside the piano-roll stage seeks the active lane (default: match)
+        if self._stage_inner.contains(pos) and self._stage_inner.width() > 1.0:
+            frac = float(
+                np.clip((pos.x() - self._stage_inner.left()) / self._stage_inner.width(), 0.0, 0.95)
+            )
+            lane = self._active_lane or "match"
+            song_label = "Query (A)" if lane == "query" else "Matched Song (B)"
+            return lane, frac, f"Click to play {song_label} from {round(frac * 100)}%", None
+
+        return "", 0.0, None, None
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        lane, _frac, tip, hover_key = self._hit_test(event.position())
+        if lane:
+            self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            if tip:
+                self.setToolTip(tip)
+        else:
+            self.unsetCursor()
+            self.setToolTip("")
+
+        if hover_key != self._hover_target:
+            self._hover_target = hover_key
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            lane, frac, _tip, _hover_key = self._hit_test(event.position())
+            if lane:
+                self.play_requested.emit(lane, frac)
+                return
+        super().mousePressEvent(event)
+
+    # ------------------------------------------------------------------
     # Painting
     # ------------------------------------------------------------------
+
+    def _compute_layout(self) -> tuple[QRectF, QRectF, QRectF, QRectF]:
+        w = float(self.width())
+        h = float(self.height())
+        margin = 14.0
+        card_w = min(148.0, max(110.0, w * 0.17))
+        card_h = min(215.0, h - 2.0 * margin - 34.0)
+        card_y = (h - card_h) * 0.5 + 8.0
+
+        left_card = QRectF(margin, card_y, card_w, card_h)
+        right_card = QRectF(w - margin - card_w, card_y, card_w, card_h)
+        stage = QRectF(
+            left_card.right() + 16.0,
+            margin + 28.0,
+            max(120.0, right_card.left() - left_card.right() - 32.0),
+            max(120.0, h - 2.0 * margin - 42.0),
+        )
+        inner = stage.adjusted(38.0, 26.0, -12.0, -14.0)
+        return left_card, right_card, stage, inner
 
     def paintEvent(self, _event: object) -> None:
         p = QPainter(self)
@@ -236,33 +343,28 @@ class NoteTransferCanvas(QWidget):
                 QRectF(0, 0, w, h),
                 Qt.AlignmentFlag.AlignCenter,
                 "Load a song & run a search, then select any match to watch the\n"
-                "melody notes transfer from the query album onto the matched song.",
+                "melody notes transfer — and click any note or album to listen!",
             )
             p.end()
             return
 
-        # Layout: Left Album Card | Center Piano-Roll Stage | Right Album Card
-        margin = 14.0
-        card_w = min(148.0, max(110.0, w * 0.17))
-        card_h = min(215.0, h - 2.0 * margin - 34.0)
-        card_y = (h - card_h) * 0.5 + 8.0
+        left_card, right_card, stage, inner = self._compute_layout()
+        self._left_card = left_card
+        self._right_card = right_card
+        self._stage = stage
+        self._stage_inner = inner
 
-        left_card = QRectF(margin, card_y, card_w, card_h)
-        right_card = QRectF(w - margin - card_w, card_y, card_w, card_h)
-        stage = QRectF(
-            left_card.right() + 16.0,
-            margin + 28.0,
-            max(120.0, right_card.left() - left_card.right() - 32.0),
-            max(120.0, h - 2.0 * margin - 42.0),
-        )
-
-        # Draw top HUD banner with live morph phase
-        self._draw_hud(p, QRectF(margin, 6.0, w - 2 * margin, 24.0))
-
-        # Draw center piano-roll stage background & horizontal pitch gridlines
+        self._draw_hud(p, QRectF(14.0, 6.0, w - 28.0, 24.0))
         self._draw_stage_grid(p, stage)
 
-        # Draw Left & Right stylized album cards
+        query_glow = (
+            1.0
+            if self._active_lane == "query"
+            else max(0.0, 1.0 - self._progress * 1.6)
+        )
+        snap_glow = max(0.0, (self._progress - 0.72) / 0.28)
+        match_glow = 1.0 if self._active_lane == "match" else snap_glow
+
         self._draw_album_card(
             p,
             left_card,
@@ -271,10 +373,11 @@ class NoteTransferCanvas(QWidget):
                 f"{format_timestamp(self._match.query_start_sec)}–"
                 f"{format_timestamp(self._match.query_end_sec)}"
             ),
+            badge="▶ PLAYING A" if self._active_lane == "query" else "CLICK TO PLAY A",
             accent=QColor(PALETTE["accent_query"]),
-            glow_intensity=max(0.0, 1.0 - self._progress * 1.6),
+            glow_intensity=query_glow,
+            hovered=(self._hover_target == ("card", 0)),
         )
-        snap_glow = max(0.0, (self._progress - 0.72) / 0.28)
         self._draw_album_card(
             p,
             right_card,
@@ -283,50 +386,64 @@ class NoteTransferCanvas(QWidget):
                 f"{format_timestamp(self._match.match_start_sec)}–"
                 f"{format_timestamp(self._match.match_end_sec)}"
             ),
+            badge="▶ PLAYING B" if self._active_lane == "match" else "CLICK TO PLAY B",
             accent=QColor(PALETTE["accent_match"]),
-            glow_intensity=snap_glow,
+            glow_intensity=match_glow,
+            hovered=(self._hover_target == ("card", 1)),
         )
 
-        # Draw target song's fixed melody notes on the piano-roll stage
-        self._draw_target_notes(p, stage, snap_glow=snap_glow)
-
-        # Draw animated query notes flying out of Left Album -> morphing -> snapping onto Target!
-        self._draw_flying_query_notes(p, left_card, stage)
+        self._draw_target_notes(p, stage, inner, snap_glow=snap_glow)
+        self._draw_flying_query_notes(p, left_card, stage, inner)
+        self._draw_audio_playhead(p, stage, inner)
 
         p.end()
 
     def _draw_hud(self, p: QPainter, rect: QRectF) -> None:
         assert self._match is not None
-        t = self._progress
-        if t < 0.25:
-            phase = "1 / 3  Extracting melody notes from Query Album..."
+        q_name = (
+            self._query_title.replace("_", " ").title()
+            if "_" in self._query_title
+            else self._query_title
+        )
+        if self._active_lane == "query":
+            phase = f"▶ Playing A ({q_name})  ·  Click B or any amber note to switch live"
             badge_col = QColor(PALETTE["accent_query"])
-        elif t < 0.85:
-            phase = (
-                f"2 / 3  Aligning  ·  {describe_key_offset(self._match.key_offset_semitones)}"
-                f"  ·  {describe_tempo_ratio(self._match.tempo_ratio)}"
-            )
-            badge_col = QColor(PALETTE["accent_primary_hover"])
+        elif self._active_lane == "match":
+            phase = f"▶ Playing B ({self._match.title})  ·  Click A or any cyan note to switch live"
+            badge_col = QColor(PALETTE["accent_match"])
         else:
-            phase = (
-                f"3 / 3  Matched!  ·  {self._match.similarity_score * 100:.1f}% similarity  ·  "
-                f"Notes locked onto {self._match.title}"
-            )
-            badge_col = QColor(PALETTE["accent_snap"])
+            t = self._progress
+            if t < 0.25:
+                phase = "1 / 3  Extracting melody notes from Query Album..."
+                badge_col = QColor(PALETTE["accent_query"])
+            elif t < 0.85:
+                phase = (
+                    f"2 / 3  Aligning  ·  {describe_key_offset(self._match.key_offset_semitones)}"
+                    f"  ·  {describe_tempo_ratio(self._match.tempo_ratio)}"
+                )
+                badge_col = QColor(PALETTE["accent_primary_hover"])
+            else:
+                phase = (
+                    f"3 / 3  Matched ({self._match.similarity_score * 100:.1f}%)  ·  "
+                    "Click any note or album to listen & compare A / B"
+                )
+                badge_col = QColor(PALETTE["accent_snap"])
 
-        p.setFont(QFont("SF Pro Text", 11, QFont.Weight.DemiBold))
+        p.setFont(QFont("SF Pro Text", 10.5, QFont.Weight.DemiBold))
+        elided = p.fontMetrics().elidedText(
+            phase, Qt.TextElideMode.ElideRight, int(rect.width() - 8.0)
+        )
         p.setPen(badge_col)
-        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, phase)
+        p.drawText(rect, Qt.AlignmentFlag.AlignCenter, elided)
 
     def _draw_stage_grid(self, p: QPainter, stage: QRectF) -> None:
-        # Rounded stage container
         bg_path = QPainterPath()
         bg_path.addRoundedRect(stage, 10.0, 10.0)
         p.fillPath(bg_path, QColor("#111622"))
+        p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(QColor(PALETTE["border"]), 1.0))
         p.drawPath(bg_path)
 
-        # Subtle pitch gridlines every 4 semitones
         p.setFont(QFont("SF Pro Text", 9))
         p_lo = int(self._pitch_min)
         p_hi = int(self._pitch_max)
@@ -342,10 +459,9 @@ class NoteTransferCanvas(QWidget):
                 _midi_to_label(midi_p),
             )
 
-        # Legend in top-right corner of stage (spaced cleanly without overlap)
         items = [
-            (PALETTE["accent_query"], "Query Notes"),
-            (PALETTE["accent_match"], "Target Song"),
+            (PALETTE["accent_query"], "A: Query Notes"),
+            (PALETTE["accent_match"], "B: Target Song"),
             (PALETTE["accent_snap"], "Aligned Lock"),
         ]
         p.setFont(QFont("SF Pro Text", 9))
@@ -369,27 +485,28 @@ class NoteTransferCanvas(QWidget):
         *,
         title: str,
         subtitle: str,
+        badge: str,
         accent: QColor,
         glow_intensity: float,
+        hovered: bool,
     ) -> None:
-        # Outer card glow when active
-        if glow_intensity > 0.02:
+        eff_glow = max(glow_intensity, 0.55 if hovered else 0.0)
+        if eff_glow > 0.02:
             glow_col = QColor(accent)
-            glow_col.setAlpha(int(65 * glow_intensity))
+            glow_col.setAlpha(int(75 * eff_glow))
             p.setPen(QPen(glow_col, 6.0))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRoundedRect(rect.adjusted(-2, -2, 2, 2), 12.0, 12.0)
 
         card_path = QPainterPath()
         card_path.addRoundedRect(rect, 10.0, 10.0)
-        p.fillPath(card_path, QColor(PALETTE["bg_elevated"]))
+        p.fillPath(card_path, QColor("#242C3D" if hovered else PALETTE["bg_elevated"]))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(accent if glow_intensity > 0.1 else QColor(PALETTE["border"]), 1.4))
+        p.setPen(QPen(accent if eff_glow > 0.1 else QColor(PALETTE["border"]), 1.5))
         p.drawPath(card_path)
 
-        # Stylized vinyl / album artwork square at top of card
         art_margin = 12.0
-        art_size = min(rect.width() - 2 * art_margin, rect.height() * 0.56)
+        art_size = min(rect.width() - 2 * art_margin, rect.height() * 0.48)
         art_rect = QRectF(
             rect.center().x() - art_size * 0.5,
             rect.top() + art_margin,
@@ -403,7 +520,6 @@ class NoteTransferCanvas(QWidget):
         p.setPen(QPen(accent, 1.0))
         p.drawRoundedRect(art_rect, 8.0, 8.0)
 
-        # Vinyl disc grooves inside album art
         center = art_rect.center()
         r_outer = art_size * 0.36
         p.setBrush(QColor("#0B0E14"))
@@ -417,13 +533,12 @@ class NoteTransferCanvas(QWidget):
         p.setBrush(QColor("#0F1219"))
         p.drawEllipse(center, r_outer * 0.09, r_outer * 0.09)
 
-        # Title & timestamp badge (clean up underscore filenames so word-wrap works nicely)
         display_title = title.replace("_", " ").title() if "_" in title else title
         text_rect = QRectF(
             rect.left() + 8.0,
             art_rect.bottom() + 6.0,
             rect.width() - 16.0,
-            38.0,
+            36.0,
         )
         p.setPen(QColor(PALETTE["text_primary"]))
         p.setFont(QFont("SF Pro Text", 9.5, QFont.Weight.DemiBold))
@@ -436,37 +551,65 @@ class NoteTransferCanvas(QWidget):
             elided,
         )
 
-        sub_rect = QRectF(rect.left() + 4.0, rect.bottom() - 22.0, rect.width() - 8.0, 18.0)
+        sub_rect = QRectF(rect.left() + 4.0, rect.bottom() - 36.0, rect.width() - 8.0, 16.0)
         p.setPen(accent)
         p.setFont(QFont("SF Pro Text", 8.5))
         p.drawText(sub_rect, Qt.AlignmentFlag.AlignCenter, subtitle)
 
-    def _draw_target_notes(self, p: QPainter, stage: QRectF, *, snap_glow: float) -> None:
-        inner = stage.adjusted(38.0, 26.0, -12.0, -14.0)
+        badge_rect = QRectF(rect.left() + 8.0, rect.bottom() - 20.0, rect.width() - 16.0, 15.0)
+        p.setPen(QColor("#FFFFFF" if eff_glow > 0.7 else PALETTE["text_secondary"]))
+        p.setFont(QFont("SF Pro Text", 7.8, QFont.Weight.Bold))
+        p.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+
+    def _draw_target_notes(
+        self,
+        p: QPainter,
+        stage: QRectF,
+        inner: QRectF,
+        *,
+        snap_glow: float,
+    ) -> None:
+        self._target_hitboxes = []
         amber = QColor(PALETTE["accent_match"])
         snap_col = QColor(PALETTE["accent_snap"])
 
-        for note in self._target_notes:
-            u0 = (note.onset - self._m_origin) / self._m_span
-            u1 = (note.offset - self._m_origin) / self._m_span
-            x0 = inner.left() + np.clip(u0, 0.0, 1.0) * inner.width()
-            x1 = inner.left() + np.clip(u1, 0.0, 1.0) * inner.width()
+        # Dim slightly if user is solo-auditioning A (Query), brighten if listening to B (Match)
+        lane_dim = 0.40 if self._active_lane == "query" else 1.0
+        ph = self._audio_playhead
+
+        for idx, note in enumerate(self._target_notes):
+            u0 = float(np.clip((note.onset - self._m_origin) / self._m_span, 0.0, 1.0))
+            u1 = float(np.clip((note.offset - self._m_origin) / self._m_span, 0.0, 1.0))
+            x0 = inner.left() + u0 * inner.width()
+            x1 = inner.left() + u1 * inner.width()
             nw = max(7.0, x1 - x0)
             y = self._pitch_to_y(note.pitch_midi, stage)
             pill = QRectF(x0, y - 5.5, nw, 11.0)
+            self._target_hitboxes.append((pill, note, u0))
 
-            # Soft glow pulse when query notes lock in
-            if snap_glow > 0.05:
+            is_playing_note = self._active_lane == "match" and ph is not None and (u0 - 0.015 <= ph <= u1 + 0.015)
+            is_hovered = self._hover_target == ("match", idx)
+
+            if is_playing_note or is_hovered:
+                halo = QColor("#FDE68A" if is_playing_note else amber)
+                halo.setAlpha(170 if is_playing_note else 110)
+                p.setBrush(halo)
+                p.setPen(Qt.PenStyle.NoPen)
+                p.drawRoundedRect(pill.adjusted(-4, -4, 4, 4), 8.0, 8.0)
+            elif snap_glow > 0.05 and self._active_lane is None:
                 halo = QColor(snap_col)
                 halo.setAlpha(int(95 * snap_glow))
                 p.setBrush(halo)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.drawRoundedRect(pill.adjusted(-3, -3, 3, 3), 7.0, 7.0)
 
-            fill = QColor(amber)
-            fill.setAlpha(155)
+            fill = QColor(amber.lighter(135) if is_playing_note else amber)
+            fill.setAlpha(int((245 if is_playing_note else 175) * lane_dim))
             p.setBrush(fill)
-            p.setPen(QPen(amber.lighter(125), 1.0))
+            border = QColor("#FFFFFF" if (is_playing_note or is_hovered) else amber.lighter(125))
+            border.setAlpha(int(255 * lane_dim))
+            p.setPen(QPen(border, 1.5 if is_playing_note else 1.0))
             p.drawRoundedRect(pill, 5.0, 5.0)
 
     def _draw_flying_query_notes(
@@ -474,41 +617,41 @@ class NoteTransferCanvas(QWidget):
         p: QPainter,
         left_card: QRectF,
         stage: QRectF,
+        inner: QRectF,
     ) -> None:
         assert self._match is not None
+        self._query_hitboxes = []
         if not self._query_notes:
             return
 
-        inner = stage.adjusted(38.0, 26.0, -12.0, -14.0)
         album_origin = QPointF(left_card.center().x(), left_card.top() + left_card.height() * 0.35)
         key_off = self._match.key_offset_semitones
         cyan = QColor(PALETTE["accent_query"])
         emerald = QColor(PALETTE["accent_snap"])
 
+        lane_dim = 0.35 if self._active_lane == "match" else 1.0
+        ph = self._audio_playhead
         n_total = max(1, len(self._query_notes))
 
         for idx, note in enumerate(self._query_notes):
-            # Subtle wave stagger so notes peel off the album cover sequentially like ribbons
             stagger = 0.14 * (idx / n_total)
-            local_t = max(0.0, min(1.0, (self._progress - stagger * 0.5) / max(0.2, 1.0 - stagger * 0.5)))
+            local_t = max(
+                0.0, min(1.0, (self._progress - stagger * 0.5) / max(0.2, 1.0 - stagger * 0.5))
+            )
 
-            # Original query note coordinates (before key transposition & tempo alignment)
-            q_u0 = (note.onset - self._q_origin) / self._q_span
-            q_u1 = (note.offset - self._q_origin) / self._q_span
-            # Start slightly compressed on the left half of stage if query tempo != match tempo
-            orig_x0 = inner.left() + np.clip(q_u0, 0.0, 1.0) * inner.width() * 0.88
-            orig_x1 = inner.left() + np.clip(q_u1, 0.0, 1.0) * inner.width() * 0.88
+            q_u0 = float(np.clip((note.onset - self._q_origin) / self._q_span, 0.0, 1.0))
+            q_u1 = float(np.clip((note.offset - self._q_origin) / self._q_span, 0.0, 1.0))
+            orig_x0 = inner.left() + q_u0 * inner.width() * 0.88
+            orig_x1 = inner.left() + q_u1 * inner.width() * 0.88
             orig_w = max(7.0, orig_x1 - orig_x0)
             orig_y = self._pitch_to_y(note.pitch_midi, stage)
 
-            # Destination coordinates (transposed by -key_offset and aligned to target span!)
-            dst_x0 = inner.left() + np.clip(q_u0, 0.0, 1.0) * inner.width()
-            dst_x1 = inner.left() + np.clip(q_u1, 0.0, 1.0) * inner.width()
+            dst_x0 = inner.left() + q_u0 * inner.width()
+            dst_x1 = inner.left() + q_u1 * inner.width()
             dst_w = max(7.0, dst_x1 - dst_x0)
             dst_y = self._pitch_to_y(note.pitch_midi - key_off, stage)
 
             if local_t < 0.30:
-                # Phase 1: Notes launch out of the Query Song's album cover
                 u = _ease_out_back(local_t / 0.30)
                 cx = album_origin.x() + (orig_x0 - album_origin.x()) * u
                 cy = album_origin.y() + (orig_y - album_origin.y()) * u
@@ -518,9 +661,7 @@ class NoteTransferCanvas(QWidget):
                 trail_start = album_origin
                 color = QColor(cyan)
             else:
-                # Phase 2 & 3: Glide, transpose vertically, stretch horizontally, and snap!
                 u = _ease_in_out_cubic((local_t - 0.30) / 0.70)
-                # Gentle parabolic arc during mid-flight so the transfer feels organic
                 arc = -14.0 * math.sin(math.pi * u)
                 cx = orig_x0 + (dst_x0 - orig_x0) * u
                 cy = orig_y + (dst_y - orig_y) * u + arc
@@ -529,38 +670,59 @@ class NoteTransferCanvas(QWidget):
                 alpha = 235
                 trail_start = QPointF(orig_x0 + orig_w * 0.5, orig_y)
 
-                # Blend cyan -> emerald as note snaps into alignment at u -> 1.0
-                snap_blend = max(0.0, (u - 0.75) / 0.25)
+                snap_blend = max(0.0, (u - 0.75) / 0.25) if self._active_lane != "query" else 0.0
                 color = QColor(
                     round(cyan.red() + (emerald.red() - cyan.red()) * snap_blend),
                     round(cyan.green() + (emerald.green() - cyan.green()) * snap_blend),
                     round(cyan.blue() + (emerald.blue() - cyan.blue()) * snap_blend),
                 )
 
-            # Faint glowing motion trail while in flight (fades out once locked)
+            pill = QRectF(cx, cy - nh * 0.5, nw, nh)
+            self._query_hitboxes.append((pill, note, q_u0))
+
+            is_playing_note = self._active_lane == "query" and ph is not None and (q_u0 - 0.015 <= ph <= q_u1 + 0.015)
+            is_hovered = self._hover_target == ("query", idx)
+
             if 0.04 < local_t < 0.94:
-                trail_alpha = int(55 * math.sin(math.pi * local_t))
+                trail_alpha = int(55 * math.sin(math.pi * local_t) * lane_dim)
                 trail_col = QColor(cyan)
                 trail_col.setAlpha(trail_alpha)
                 p.setPen(QPen(trail_col, 1.4))
                 p.drawLine(trail_start, QPointF(cx + nw * 0.5, cy))
 
-            # Draw the glowing note pill
-            pill = QRectF(cx, cy - nh * 0.5, nw, nh)
-            grad = QRadialGradient(pill.center(), max(nw, 14.0) * 0.8)
-            glow = QColor(color)
-            glow.setAlpha(int(alpha * 0.38))
+            eff_alpha = int((255 if is_playing_note else alpha) * lane_dim)
+            draw_col = color.lighter(135) if is_playing_note else color
+
+            grad = QRadialGradient(pill.center(), max(nw, 14.0) * (1.2 if is_playing_note else 0.8))
+            glow = QColor(draw_col)
+            glow.setAlpha(int(eff_alpha * (0.72 if (is_playing_note or is_hovered) else 0.38)))
             grad.setColorAt(0.0, glow)
-            grad.setColorAt(1.0, QColor(color.red(), color.green(), color.blue(), 0))
+            grad.setColorAt(1.0, QColor(draw_col.red(), draw_col.green(), draw_col.blue(), 0))
             p.setBrush(QBrush(grad))
             p.setPen(Qt.PenStyle.NoPen)
             p.drawRoundedRect(pill.adjusted(-4, -4, 4, 4), 8.0, 8.0)
 
-            fill = QColor(color)
-            fill.setAlpha(alpha)
+            fill = QColor(draw_col)
+            fill.setAlpha(eff_alpha)
             p.setBrush(fill)
-            p.setPen(QPen(color.lighter(135), 1.1))
+            border = QColor("#FFFFFF" if (is_playing_note or is_hovered) else draw_col.lighter(135))
+            border.setAlpha(eff_alpha)
+            p.setPen(QPen(border, 1.6 if is_playing_note else 1.1))
             p.drawRoundedRect(pill, 4.5, 4.5)
+
+    def _draw_audio_playhead(self, p: QPainter, stage: QRectF, inner: QRectF) -> None:
+        if self._audio_playhead is None or self._active_lane is None:
+            return
+        x = inner.left() + self._audio_playhead * inner.width()
+        col = QColor(
+            PALETTE["accent_query"] if self._active_lane == "query" else PALETTE["accent_match"]
+        )
+        glow = QColor(col)
+        glow.setAlpha(75)
+        p.setPen(QPen(glow, 6.0))
+        p.drawLine(QPointF(x, stage.top() + 20.0), QPointF(x, stage.bottom() - 8.0))
+        p.setPen(QPen(col, 2.0))
+        p.drawLine(QPointF(x, stage.top() + 20.0), QPointF(x, stage.bottom() - 8.0))
 
     def _pitch_to_y(self, pitch_midi: float, stage: QRectF) -> float:
         inner_top = stage.top() + 26.0
@@ -572,15 +734,55 @@ class NoteTransferCanvas(QWidget):
 
 
 class MatchVisualizerWidget(QWidget):
-    """Tabbed match visualizer combining the Note-Transfer Animation and Pitch-Contour Overlay."""
+    """Tabbed match visualizer with clickable Note-Transfer Animation and A/B pattern switcher."""
+
+    # Signals wired to MainWindow's AudioSegmentPlayer
+    play_lane_requested = Signal(str, float)  # ("query" | "match", start_fraction [0..1])
+    alternate_ab_requested = Signal()  # Play A then immediately play B back-to-back
+    stop_audio_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._updating_slider = False
+        self._has_match = False
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(6)
+
+        # Dedicated A/B Pattern Audition & Switcher Bar
+        ab_row = QHBoxLayout()
+        ab_row.setSpacing(6)
+
+        lbl_ab = QLabel("Compare Pattern:")
+        lbl_ab.setObjectName("MutedLabel")
+        ab_row.addWidget(lbl_ab)
+
+        self.btn_play_a = QPushButton("▶ A: Query Pattern")
+        self.btn_play_a.setEnabled(False)
+        self.btn_play_a.setToolTip("Listen to the matched pattern in the Query song (switches live mid-phrase if B is playing)")
+        self.btn_play_a.clicked.connect(lambda: self.play_lane_requested.emit("query", -1.0))
+        ab_row.addWidget(self.btn_play_a)
+
+        self.btn_play_b = QPushButton("▶ B: Matched Pattern")
+        self.btn_play_b.setEnabled(False)
+        self.btn_play_b.setToolTip("Listen to the matched pattern in the Resembling song (switches live mid-phrase if A is playing)")
+        self.btn_play_b.clicked.connect(lambda: self.play_lane_requested.emit("match", -1.0))
+        ab_row.addWidget(self.btn_play_b)
+
+        self.btn_compare_ab = QPushButton("⇄ Play A → B")
+        self.btn_compare_ab.setEnabled(False)
+        self.btn_compare_ab.setToolTip("Play Query's pattern followed immediately by Matched Song's pattern back-to-back")
+        self.btn_compare_ab.clicked.connect(self.alternate_ab_requested.emit)
+        ab_row.addWidget(self.btn_compare_ab)
+
+        self.btn_stop_ab = QPushButton("■ Stop")
+        self.btn_stop_ab.setEnabled(False)
+        self.btn_stop_ab.clicked.connect(self.stop_audio_requested.emit)
+        ab_row.addWidget(self.btn_stop_ab)
+        ab_row.addStretch(1)
+
+        layout.addLayout(ab_row)
 
         self._tabs = QTabWidget()
 
@@ -592,6 +794,7 @@ class MatchVisualizerWidget(QWidget):
 
         self.canvas = NoteTransferCanvas()
         self.canvas.set_progress_listener(self._on_canvas_progress)
+        self.canvas.play_requested.connect(self.play_lane_requested.emit)
         anim_layout.addWidget(self.canvas, stretch=1)
 
         ctrl_row = QHBoxLayout()
@@ -618,7 +821,7 @@ class MatchVisualizerWidget(QWidget):
 
         self._tabs.addTab(anim_tab, "✨ Note-Transfer Animation")
 
-        # Tab 2: Aligned Pitch-Contour Overlay (pyqtgraph)
+        # Tab 2: Aligned Pitch-Contour Overlay (clickable to seek!)
         contour_tab = QWidget()
         contour_layout = QVBoxLayout(contour_tab)
         contour_layout.setContentsMargins(8, 8, 8, 8)
@@ -627,27 +830,45 @@ class MatchVisualizerWidget(QWidget):
         self._contour_plot.setBackground(PALETTE["bg_surface"])
         self._contour_plot.showGrid(x=True, y=True, alpha=0.18)
         self._contour_plot.addLegend(offset=(10, 10))
-        self._contour_plot.setLabel("bottom", "Normalized Match Progress (%)", color=PALETTE["text_secondary"])
+        self._contour_plot.setLabel(
+            "bottom",
+            "Normalized Match Progress (%) — Click anywhere to seek",
+            color=PALETTE["text_secondary"],
+        )
         self._contour_plot.setLabel("left", "Pitch (MIDI semitones)", color=PALETTE["text_secondary"])
         self._query_curve = self._contour_plot.plot(
             pen=pg.mkPen(PALETTE["accent_query"], width=2.2),
-            name="Query (transposed to match key)",
+            name="A: Query (transposed to match key)",
         )
         self._match_curve = self._contour_plot.plot(
             pen=pg.mkPen(PALETTE["accent_match"], width=2.0, style=Qt.PenStyle.DashLine),
-            name="Matched Song",
+            name="B: Matched Song",
         )
+        self._contour_playhead = pg.InfiniteLine(
+            pos=0.0,
+            angle=90,
+            pen=pg.mkPen(PALETTE["accent_snap"], width=2.0),
+        )
+        self._contour_playhead.hide()
+        self._contour_plot.addItem(self._contour_playhead)
+        self._contour_plot.scene().sigMouseClicked.connect(self._on_contour_clicked)
         contour_layout.addWidget(self._contour_plot)
         self._tabs.addTab(contour_tab, "📈 Aligned Pitch Contour")
 
         layout.addWidget(self._tabs, stretch=1)
 
-        self.lbl_explanation = QLabel("Select a matched song from the table to inspect alignment details.")
+        self.lbl_explanation = QLabel("Select a matched song from the table to inspect and A/B listen.")
         self.lbl_explanation.setObjectName("MutedLabel")
         self.lbl_explanation.setWordWrap(True)
         layout.addWidget(self.lbl_explanation)
 
     def show_match(self, query_title: str, match: MatchResult | None) -> None:
+        self._has_match = match is not None
+        self.btn_play_a.setEnabled(self._has_match)
+        self.btn_play_b.setEnabled(self._has_match)
+        self.btn_compare_ab.setEnabled(self._has_match)
+        self.set_audio_state(None, None)
+
         self.canvas.set_match(query_title, match)
         if match is None:
             self._query_curve.setData([], [])
@@ -665,13 +886,49 @@ class MatchVisualizerWidget(QWidget):
         ):
             qx = np.linspace(0.0, 100.0, len(match.aligned_query_pitch))
             mx = np.linspace(0.0, 100.0, len(match.aligned_match_pitch))
-            # Shift query into matched song's key so visual overlap is immediately obvious
             q_transposed = match.aligned_query_pitch - np.float32(match.key_offset_semitones)
             self._query_curve.setData(qx, q_transposed)
             self._match_curve.setData(mx, match.aligned_match_pitch)
         else:
             self._query_curve.setData([], [])
             self._match_curve.setData([], [])
+
+    def set_audio_state(self, active_lane: str | None, playhead_frac: float | None) -> None:
+        """Sync A/B button highlights, canvas playhead, and contour plot playhead."""
+        self.canvas.set_audio_state(active_lane, playhead_frac)
+        self.btn_stop_ab.setEnabled(active_lane is not None)
+
+        # Highlight active A or B button cleanly
+        self.btn_play_a.setStyleSheet(
+            f"border: 1.5px solid {PALETTE['accent_query']}; background-color: #16324A; color: #FFFFFF;"
+            if active_lane == "query"
+            else ""
+        )
+        self.btn_play_b.setStyleSheet(
+            f"border: 1.5px solid {PALETTE['accent_match']}; background-color: #3D2B14; color: #FFFFFF;"
+            if active_lane == "match"
+            else ""
+        )
+
+        if active_lane is not None and playhead_frac is not None:
+            col = PALETTE["accent_query"] if active_lane == "query" else PALETTE["accent_match"]
+            self._contour_playhead.setPen(pg.mkPen(col, width=2.2))
+            self._contour_playhead.setPos(playhead_frac * 100.0)
+            self._contour_playhead.show()
+        else:
+            self._contour_playhead.hide()
+
+    def _on_contour_clicked(self, event: object) -> None:
+        if not self._has_match:
+            return
+        scene_pos = event.scenePos()  # type: ignore[attr-defined]
+        vb = self._contour_plot.getPlotItem().getViewBox()
+        if not vb.sceneBoundingRect().contains(scene_pos):
+            return
+        data_pt = vb.mapSceneToView(scene_pos)
+        frac = float(np.clip(data_pt.x() / 100.0, 0.0, 0.95))
+        lane = self.canvas._active_lane or "match"
+        self.play_lane_requested.emit(lane, frac)
 
     def _on_loop_toggled(self, checked: bool) -> None:
         self.btn_loop.setText("↻ Loop: On" if checked else "↻ Loop: Off")

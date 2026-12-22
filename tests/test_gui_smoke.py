@@ -75,6 +75,24 @@ def test_mainwindow_and_note_transfer_animation_render_offscreen(tmp_path: Path)
         assert not pix.isNull()
         assert pix.width() >= 300 and pix.height() >= 250
 
+    # 4. Verify interactive hit-testing (left album -> 'query', right album -> 'match', note pills)
+    #    and A/B playhead illumination rendering
+    lane_l, frac_l, _, _ = canvas._hit_test(canvas._left_card.center())
+    lane_r, frac_r, _, _ = canvas._hit_test(canvas._right_card.center())
+    assert lane_l == "query" and frac_l == 0.0
+    assert lane_r == "match" and frac_r == 0.0
+    assert canvas._query_hitboxes and canvas._target_hitboxes
+
+    first_note_rect = canvas._query_hitboxes[0][0]
+    lane_n, frac_n, tip_n, _ = canvas._hit_test(first_note_rect.center())
+    assert lane_n == "query" and 0.0 <= frac_n <= 1.0 and tip_n is not None
+
+    win.visualizer.set_audio_state("query", 0.35)
+    assert not canvas.grab().isNull()
+    win.visualizer.set_audio_state("match", 0.65)
+    assert not canvas.grab().isNull()
+    win.visualizer.set_audio_state(None, None)
+
     canvas.pause()
     win.close()
 

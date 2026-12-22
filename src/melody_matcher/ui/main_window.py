@@ -32,7 +32,7 @@ from melody_matcher.alignment.scorer import format_timestamp
 from melody_matcher.config import EngineConfig
 from melody_matcher.engine import MelodySearchEngine
 from melody_matcher.indexing.builder import IndexStats
-from melody_matcher.ingestion.audio_loader import AudioData, strip_ansi
+from melody_matcher.ingestion.audio_loader import AudioData, load_audio, strip_ansi
 from melody_matcher.ingestion.mic_capture import MicRecorder
 from melody_matcher.models import AlignmentMode, MatchResult, MelodySequence
 from melody_matcher.ui.audio_player import AudioSegmentPlayer
@@ -71,7 +71,13 @@ class MainWindow(QMainWindow):
 
         self._player = AudioSegmentPlayer(self)
         self._player.position_changed.connect(self._on_playhead_moved)
+        self._player.clip_progress_changed.connect(self._on_clip_progress)
         self._player.playback_finished.connect(self._on_playback_finished)
+
+        # Active A/B pattern comparison state + cached matched clip for instant switching
+        self._playing_lane: str | None = None  # "query" | "match" | "query_region" | None
+        self._ab_queue_next_match = False
+        self._cached_match_audio: tuple[tuple[str, float, float], AudioData] | None = None
 
         self._mic = MicRecorder(sample_rate=self._config.extraction.audio_sample_rate)
         self._mic_level = 0.0
@@ -182,7 +188,7 @@ class MainWindow(QMainWindow):
 
         self.btn_stop_audio = QPushButton("■ Stop")
         self.btn_stop_audio.setEnabled(False)
-        self.btn_stop_audio.clicked.connect(self._player.stop)
+        self.btn_stop_audio.clicked.connect(self._stop_all_playback)
         wave_header.addWidget(self.btn_stop_audio)
 
         wave_layout.addLayout(wave_header)
@@ -291,6 +297,9 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right_card)
         right_layout.setContentsMargins(10, 10, 10, 10)
         self.visualizer = MatchVisualizerWidget()
+        self.visualizer.play_lane_requested.connect(self._on_play_pattern_lane)
+        self.visualizer.alternate_ab_requested.connect(self._on_play_ab_alternate)
+        self.visualizer.stop_audio_requested.connect(self._stop_all_playback)
         right_layout.addWidget(self.visualizer, stretch=1)
         splitter.addWidget(right_card)
 
@@ -434,13 +443,21 @@ class MainWindow(QMainWindow):
         self.spin_end.setEnabled(checked)
         self.waveform.set_region_visible(checked)
 
+    def _stop_all_playback(self) -> None:
+        self._ab_queue_next_match = False
+        self._playing_lane = None
+        self._player.stop(natural=False)
+        self.visualizer.set_audio_state(None, None)
+
     def _on_play_query(self) -> None:
         if self._current_audio is None:
             return
+        self._ab_queue_next_match = False
         if self.chk_use_range.isChecked():
             s, e = self.waveform.get_region()
         else:
             s, e = 0.0, self._current_audio.duration
+        self._playing_lane = "query_region"
         if self._player.play_samples(
             self._current_audio.samples,
             self._current_audio.sample_rate,
@@ -451,11 +468,22 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f"Playing query {format_timestamp(s)}–{format_timestamp(e)}..."
             )
+        else:
+            self._playing_lane = None
 
     def _on_play_selected_match(self) -> None:
-        match = self._selected_match()
-        if match is None:
-            return
+        self._on_play_pattern_lane("match", 0.0)
+
+    def _load_cached_match_clip(self, match: MatchResult) -> AudioData | None:
+        """Load and cache the matched song's segment so A <-> B switching is instantaneous."""
+        cache_key = (
+            match.source_path,
+            round(match.match_start_sec, 2),
+            round(match.match_end_sec, 2),
+        )
+        if self._cached_match_audio is not None and self._cached_match_audio[0] == cache_key:
+            return self._cached_match_audio[1]
+
         src = Path(match.source_path)
         if not src.exists():
             QMessageBox.information(
@@ -463,24 +491,126 @@ class MainWindow(QMainWindow):
                 "Audio File Not Local",
                 f"Cannot play '{match.title}': source file not found at {match.source_path}.",
             )
-            return
-        if self._player.play_file_segment(
+            return None
+
+        clip_audio = load_audio(
             src,
+            target_sr=self._config.extraction.audio_sample_rate,
             start_sec=match.match_start_sec,
             end_sec=match.match_end_sec,
-        ):
-            self.btn_stop_audio.setEnabled(True)
-            self.statusBar().showMessage(
-                f"Playing matched segment of '{match.title}' "
-                f"({format_timestamp(match.match_start_sec)}–{format_timestamp(match.match_end_sec)})..."
+        )
+        self._cached_match_audio = (cache_key, clip_audio)
+        return clip_audio
+
+    def _on_play_pattern_lane(self, lane: str, start_fraction: float) -> None:
+        """Play Query ('query') or Matched ('match') pattern, with live mid-phrase A <-> B switch."""
+        match = self._selected_match()
+        if match is None:
+            return
+
+        # `start_fraction < 0` means A/B toggle button: if opposite lane is currently playing,
+        # seamlessly jump to the exact same proportional position inside the other song's pattern!
+        if start_fraction < 0.0:
+            if (
+                self._player.is_playing
+                and self._playing_lane in {"query", "match"}
+                and self._playing_lane != lane
+                and self._player.current_progress < 0.92
+            ):
+                frac = self._player.current_progress
+            else:
+                frac = 0.0
+        else:
+            frac = max(0.0, min(0.95, float(start_fraction)))
+
+        # Any manual lane click cancels pending A->B auto-chain
+        self._ab_queue_next_match = False
+
+        if lane == "query":
+            if self._current_audio is None:
+                return
+            self._playing_lane = "query"
+            ok = self._player.play_samples(
+                self._current_audio.samples,
+                self._current_audio.sample_rate,
+                start_sec=match.query_start_sec,
+                end_sec=match.query_end_sec,
+                emit_playhead=True,
+                start_fraction=frac,
             )
+            if ok:
+                self.btn_stop_audio.setEnabled(True)
+                self.visualizer.set_audio_state("query", frac)
+                self.statusBar().showMessage(
+                    f"▶ A (Query): '{self._current_audio.title}' "
+                    f"{format_timestamp(match.query_start_sec)}–{format_timestamp(match.query_end_sec)}"
+                )
+            else:
+                self._playing_lane = None
+                self.visualizer.set_audio_state(None, None)
+            return
+
+        # lane == "match"
+        clip_audio = self._load_cached_match_clip(match)
+        if clip_audio is None:
+            return
+        self._playing_lane = "match"
+        ok = self._player.play_samples(
+            clip_audio.samples,
+            clip_audio.sample_rate,
+            start_sec=0.0,
+            end_sec=clip_audio.duration,
+            emit_playhead=False,
+            start_fraction=frac,
+        )
+        if ok:
+            self.btn_stop_audio.setEnabled(True)
+            self.visualizer.set_audio_state("match", frac)
+            self.statusBar().showMessage(
+                f"▶ B (Match): '{match.title}' "
+                f"{format_timestamp(match.match_start_sec)}–{format_timestamp(match.match_end_sec)}"
+            )
+        else:
+            self._playing_lane = None
+            self.visualizer.set_audio_state(None, None)
+
+    def _on_play_ab_alternate(self) -> None:
+        """Play Query's matched pattern (A) followed automatically by Matched Song's pattern (B)."""
+        match = self._selected_match()
+        if match is None or self._current_audio is None:
+            return
+        # Pre-warm matched audio cache before starting A so transition A -> B is crisp
+        if self._load_cached_match_clip(match) is None:
+            return
+        self._on_play_pattern_lane("query", 0.0)
+        if self._playing_lane == "query":
+            self._ab_queue_next_match = True
+            self.statusBar().showMessage(
+                f"⇄ A → B Compare: Playing A ('{self._current_audio.title}'), "
+                f"then B ('{match.title}')..."
+            )
+
+    def _on_clip_progress(self, frac: float) -> None:
+        if self._playing_lane in {"query", "match"}:
+            self.visualizer.set_audio_state(self._playing_lane, frac)
 
     def _on_playhead_moved(self, sec: float) -> None:
         self.waveform.set_playhead(sec)
 
-    def _on_playback_finished(self) -> None:
+    def _on_playback_finished(self, natural: bool) -> None:
         self.waveform.set_playhead(None)
+        finished_lane = self._playing_lane
+        self._playing_lane = None
         self.btn_stop_audio.setEnabled(False)
+        self.visualizer.set_audio_state(None, None)
+
+        if natural and self._ab_queue_next_match and finished_lane == "query":
+            self._ab_queue_next_match = False
+            QTimer.singleShot(350, self._play_queued_match_b)
+
+    def _play_queued_match_b(self) -> None:
+        if self._selected_match() is not None and not self._player.is_playing:
+            self._on_play_pattern_lane("match", 0.0)
 
     # ------------------------------------------------------------------
     # Search & Results
@@ -573,6 +703,7 @@ class MainWindow(QMainWindow):
         return None
 
     def _on_match_selected(self) -> None:
+        self._stop_all_playback()
         match = self._selected_match()
         self.btn_play_match.setEnabled(match is not None and bool(match.source_path))
         q_title = self._current_audio.title if self._current_audio else "Query Song"

@@ -58,7 +58,8 @@ class AudioSegmentPlayer(QObject):
     """Plays audio segments asynchronously with playhead ticks and instant stop."""
 
     position_changed = Signal(float)  # current position in original track seconds
-    playback_finished = Signal()
+    clip_progress_changed = Signal(float)  # normalized [0.0, 1.0] progress across full pattern
+    playback_finished = Signal(bool)  # True if finished naturally, False if stopped manually
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -67,6 +68,10 @@ class AudioSegmentPlayer(QObject):
         self._start_wall = 0.0
         self._origin_sec = 0.0
         self._duration_sec = 0.0
+        # Pattern-normalized bounds [0..1] when seeking mid-pattern
+        self._pattern_start_frac = 0.0
+        self._pattern_span_frac = 1.0
+        self._last_frac = 0.0
 
         # macOS afplay state
         self._proc: subprocess.Popen[bytes] | None = None
@@ -78,12 +83,17 @@ class AudioSegmentPlayer(QObject):
         self._sd_cursor = 0
 
         self._timer = QTimer(self)
-        self._timer.setInterval(40)
+        self._timer.setInterval(33)  # ~30 Hz smooth playhead updates
         self._timer.timeout.connect(self._on_tick)
 
     @property
     def is_playing(self) -> bool:
         return self._playing
+
+    @property
+    def current_progress(self) -> float:
+        """Current normalized position [0.0, 1.0] inside the playing pattern."""
+        return self._last_frac
 
     def play_samples(
         self,
@@ -93,10 +103,18 @@ class AudioSegmentPlayer(QObject):
         start_sec: float = 0.0,
         end_sec: float | None = None,
         emit_playhead: bool = True,
+        start_fraction: float = 0.0,
     ) -> bool:
-        """Play a slice `[start_sec, end_sec]` of an in-memory waveform."""
+        """Play a slice `[start_sec, end_sec]` (optionally starting at `start_fraction` in [0, 1])."""
         self.stop()
-        clip = _prepare_clip(samples, sample_rate, start_sec=start_sec, end_sec=end_sec)
+        full_end = float(len(samples) / sample_rate) if end_sec is None and sample_rate > 0 else float(end_sec or 0.0)
+        full_span = max(0.0, full_end - float(start_sec))
+        if full_span <= 0.02:
+            return False
+
+        frac = max(0.0, min(0.95, float(start_fraction)))
+        actual_start = float(start_sec) + frac * full_span
+        clip = _prepare_clip(samples, sample_rate, start_sec=actual_start, end_sec=full_end)
         if clip.size == 0:
             return False
 
@@ -112,10 +130,14 @@ class AudioSegmentPlayer(QObject):
 
         self._playing = True
         self._emit_playhead = emit_playhead
-        self._origin_sec = float(start_sec)
+        self._origin_sec = actual_start
         self._duration_sec = float(len(clip) / sample_rate)
+        self._pattern_start_frac = frac
+        self._pattern_span_frac = max(1e-6, 1.0 - frac)
+        self._last_frac = frac
         self._start_wall = time.monotonic()
         self._timer.start()
+        self.clip_progress_changed.emit(frac)
         return True
 
     def play_file_segment(
@@ -124,6 +146,7 @@ class AudioSegmentPlayer(QObject):
         *,
         start_sec: float = 0.0,
         end_sec: float | None = None,
+        start_fraction: float = 0.0,
     ) -> bool:
         """Load and play `[start_sec, end_sec]` from an audio file on disk."""
         try:
@@ -137,9 +160,10 @@ class AudioSegmentPlayer(QObject):
             start_sec=0.0,
             end_sec=audio.duration,
             emit_playhead=False,
+            start_fraction=start_fraction,
         )
 
-    def stop(self) -> None:
+    def stop(self, *, natural: bool = False) -> None:
         was_playing = self._playing
         self._playing = False
         self._timer.stop()
@@ -176,7 +200,7 @@ class AudioSegmentPlayer(QObject):
                 self._sd_cursor = 0
 
         if was_playing:
-            self.playback_finished.emit()
+            self.playback_finished.emit(natural)
 
     def _start_afplay(self, clip: np.ndarray, sample_rate: int) -> bool:
         """Write slice to a temp PCM_16 WAV and play out-of-process with macOS afplay."""
@@ -250,11 +274,19 @@ class AudioSegmentPlayer(QObject):
         if not self._playing:
             return
         if self._proc is not None and self._proc.poll() is not None:
-            self.stop()
+            self._last_frac = 1.0
+            self.clip_progress_changed.emit(1.0)
+            self.stop(natural=True)
             return
         elapsed = time.monotonic() - self._start_wall
         if elapsed >= self._duration_sec + 0.08:
-            self.stop()
+            self._last_frac = 1.0
+            self.clip_progress_changed.emit(1.0)
+            self.stop(natural=True)
             return
+        rel = min(1.0, elapsed / max(1e-6, self._duration_sec))
+        frac = self._pattern_start_frac + rel * self._pattern_span_frac
+        self._last_frac = min(1.0, frac)
+        self.clip_progress_changed.emit(self._last_frac)
         if self._emit_playhead:
             self.position_changed.emit(self._origin_sec + elapsed)
