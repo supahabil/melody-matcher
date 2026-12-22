@@ -44,6 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         help="Alignment mode",
     )
+    p_search.add_argument(
+        "--include-covers",
+        action="store_true",
+        help="Include covers/remasters of the same song (excluded by default)",
+    )
 
     sub.add_parser("stats", help="Show index statistics")
     return parser
@@ -93,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
                 end_sec=args.end,
                 top_k=args.top_k,
                 alignment_mode=AlignmentMode(args.mode),
+                exclude_covers=not args.include_covers,
             )
             if not matches:
                 print("No melodic matches found above threshold.")

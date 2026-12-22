@@ -12,6 +12,7 @@ from melody_matcher.alignment.retrieval import retrieve_candidates
 from melody_matcher.alignment.scorer import build_match_result
 from melody_matcher.config import EngineConfig
 from melody_matcher.extraction.pitch_tracker import extract_melody_from_audio
+from melody_matcher.filtering.cover_filter import is_same_song_or_cover
 from melody_matcher.indexing.store import MelodyStore
 from melody_matcher.indexing.vector_index import VectorIndex
 from melody_matcher.ingestion.audio_loader import load_audio
@@ -153,8 +154,17 @@ class MelodySearchEngine:
         alignment_mode: AlignmentMode = AlignmentMode.AUTO,
         pitch_backend: str = "auto",
         exclude_track_ids: set[str] | None = None,
+        exclude_covers: bool = True,
+        query_title: str | None = None,
+        query_artist: str | None = None,
+        query_work_id: str | None = None,
     ) -> list[MatchResult]:
-        """Search the index using an audio file or media URL, optionally sliced by timestamp."""
+        """Search the index using an audio file or media URL, optionally sliced by timestamp.
+
+        By default (`exclude_covers=True`), tracks detected as the same song, remasters,
+        or covers/arrangements (e.g., piano/acoustic covers of the query song) are
+        filtered out so results highlight *other* songs sharing the melody.
+        """
         audio = load_audio(
             source,
             target_sr=self.config.extraction.audio_sample_rate,
@@ -176,6 +186,10 @@ class MelodySearchEngine:
             min_score=min_score,
             alignment_mode=alignment_mode,
             exclude_track_ids=exclude_track_ids,
+            exclude_covers=exclude_covers,
+            query_title=query_title if query_title is not None else audio.title,
+            query_artist=query_artist,
+            query_work_id=query_work_id,
         )
 
     def search_sequence(
@@ -186,16 +200,36 @@ class MelodySearchEngine:
         min_score: float = 0.25,
         alignment_mode: AlignmentMode = AlignmentMode.AUTO,
         exclude_track_ids: set[str] | None = None,
+        exclude_covers: bool = True,
+        query_title: str | None = None,
+        query_artist: str | None = None,
+        query_work_id: str | None = None,
         include_aligned_contours: bool = True,
     ) -> list[MatchResult]:
         """Run two-stage (FAISS + Hough -> Subsequence DTW / Smith-Waterman) melody search."""
+        effective_excluded: set[str] = set(exclude_track_ids or set())
+        if exclude_covers and (query_title or query_work_id):
+            for track in self.store.list_tracks():
+                cand_work_id = (
+                    str(track.extra["work_id"]) if "work_id" in track.extra else None
+                )
+                if is_same_song_or_cover(
+                    query_title=query_title,
+                    candidate_title=track.title,
+                    query_artist=query_artist,
+                    candidate_artist=track.artist,
+                    query_work_id=query_work_id,
+                    candidate_work_id=cand_work_id,
+                ):
+                    effective_excluded.add(track.track_id)
+
         candidates = retrieve_candidates(
             query,
             self.vector_index,
             self.store,
             rep_config=self.config.representation,
             ret_config=self.config.retrieval,
-            exclude_track_ids=exclude_track_ids,
+            exclude_track_ids=effective_excluded,
         )
         if not candidates:
             return []
